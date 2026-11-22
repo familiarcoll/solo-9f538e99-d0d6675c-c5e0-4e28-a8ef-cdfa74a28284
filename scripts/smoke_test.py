@@ -154,6 +154,56 @@ def main() -> int:
     )
     check("blocked plan cannot commit an advance", blocked_commit["no_op"])
 
+    # 7b) Merged collection with duplicated names: order must not widen reclaim.
+    dup_a = snapshot(
+        5, 6,
+        standbys=[
+            {"name": "shared", "replayed_lsn": 2 * SIZE + 5},
+            {"name": "shared", "replayed_lsn": 6 * SIZE},
+        ],
+        slots=[
+            {"name": "slot_dup", "active": True, "restart_lsn": 2 * SIZE + 9},
+            {"name": "slot_dup", "active": True, "restart_lsn": SIZE + 3},
+        ],
+    )
+    dup_b = {
+        **dup_a,
+        "standbys": list(reversed(dup_a["standbys"])),
+        "slots": list(reversed(dup_a["slots"])),
+    }
+    code, dup_plan_a = call("POST", "/reclaim", dup_a)
+    code, dup_plan_b = call("POST", "/reclaim", dup_b)
+    check(
+        "reordered duplicate records return the same plan",
+        dup_plan_a["plan_id"] == dup_plan_b["plan_id"]
+        and dup_plan_a["snapshot_hash"] == dup_plan_b["snapshot_hash"],
+        f"{dup_plan_a.get('plan_id')} vs {dup_plan_b.get('plan_id')}",
+    )
+    check(
+        "duplicate names keep the smallest valid LSN",
+        dup_plan_a["cutoff_lsn"] == SIZE + 3
+        and dup_plan_a["highest_reclaimable_segment_start_lsn"] == 0
+        and dup_plan_a["protection_points"]["standby:shared"] == f"0/{2 * SIZE + 5:08X}",
+        str(dup_plan_a),
+    )
+
+    # 7c) One inactive duplicate name blocks even next to an active record.
+    for order in ([True, False], [False, True]):
+        dup_blocked = snapshot(
+            3, 4,
+            slots=[
+                {"name": "flip", "active": active, "restart_lsn": SIZE}
+                for active in order
+            ],
+        )
+        code, dup_blocked_plan = call("POST", "/reclaim", dup_blocked)
+        check(
+            f"inactive duplicate slot blocks (order {order})",
+            not dup_blocked_plan["reclaimable"]
+            and [b["name"] for b in dup_blocked_plan["blockers"]] == ["flip"],
+            str(dup_blocked_plan),
+        )
+
     # 8) Forward progress with the current version.
     code, ahead = call("POST", "/reclaim", snapshot(6, 7))
     code, ahead_commit = call(

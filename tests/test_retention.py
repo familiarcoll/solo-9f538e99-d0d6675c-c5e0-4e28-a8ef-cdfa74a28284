@@ -205,3 +205,129 @@ def test_text_and_integer_lsn_produce_same_snapshot():
     req_int = _req(backup_start_lsn=SEG2)
     req_text = _req(backup_start_lsn=format_lsn(SEG2))
     assert snapshot_hash(req_int) == snapshot_hash(req_text)
+
+
+# ------------------------------------------------ duplicate / reorder safety
+
+def test_same_name_standbys_resolve_to_smallest_lsn_in_any_order():
+    # A duplicated name must never let the *last* record win the cutoff.
+    a = _req(standbys=[
+        Standby(name="shared", replayed_lsn=SEG4),
+        Standby(name="shared", replayed_lsn=SEG1 + 5),
+    ])
+    b = _req(standbys=[
+        Standby(name="shared", replayed_lsn=SEG1 + 5),
+        Standby(name="shared", replayed_lsn=SEG4),
+    ])
+    plan_a = compute_plan(a)
+    plan_b = compute_plan(b)
+    assert plan_a == plan_b
+    assert plan_a.cutoff_lsn == SEG1 + 5
+    assert plan_a.highest_reclaimable_segment_start_lsn == SEG0
+    assert plan_a.protection_points["standby:shared"] == format_lsn(SEG1 + 5)
+
+
+def test_duplicated_standby_name_cannot_widen_reclaim_range():
+    # The "fast" duplicate at SEG4 must not overwrite the lagging one.
+    for order in (
+        [("shared", SEG4), ("shared", SEG1 + 5)],
+        [("shared", SEG1 + 5), ("shared", SEG4)],
+    ):
+        req = _req(standbys=[Standby(name=n, replayed_lsn=l) for n, l in order])
+        plan = compute_plan(req)
+        assert plan.highest_reclaimable_segment_start_lsn == SEG0
+
+
+def test_same_name_active_and_inactive_slot_still_blocks_in_any_order():
+    for order in (
+        [
+            ReplicationSlot(name="dup", active=True, restart_lsn=SEG3),
+            ReplicationSlot(name="dup", active=False, restart_lsn=SEG1),
+        ],
+        [
+            ReplicationSlot(name="dup", active=False, restart_lsn=SEG1),
+            ReplicationSlot(name="dup", active=True, restart_lsn=SEG3),
+        ],
+    ):
+        plan = compute_plan(_req(slots=order))
+        assert plan.reclaimable is False
+        assert plan.highest_reclaimable_segment_start_lsn is None
+        assert [b["name"] for b in plan.blockers] == ["dup"]
+
+
+def test_duplicate_slots_take_smallest_valid_restart_lsn():
+    for order in (
+        [
+            ReplicationSlot(name="dup", active=True, restart_lsn=SEG2 + 9),
+            ReplicationSlot(name="dup", active=True, restart_lsn=SEG1 + 3),
+        ],
+        [
+            ReplicationSlot(name="dup", active=True, restart_lsn=SEG1 + 3),
+            ReplicationSlot(name="dup", active=True, restart_lsn=SEG2 + 9),
+        ],
+    ):
+        plan = compute_plan(_req(slots=order))
+        assert plan.protection_points["slot:dup"] == format_lsn(SEG1 + 3)
+        assert plan.highest_reclaimable_segment_start_lsn == SEG0
+
+
+def test_null_restart_lsn_does_not_mask_a_real_pin():
+    for order in (
+        [
+            ReplicationSlot(name="dup", active=True, restart_lsn=None),
+            ReplicationSlot(name="dup", active=True, restart_lsn=SEG2 + 1),
+        ],
+        [
+            ReplicationSlot(name="dup", active=True, restart_lsn=SEG2 + 1),
+            ReplicationSlot(name="dup", active=True, restart_lsn=None),
+        ],
+    ):
+        plan = compute_plan(_req(slots=order))
+        assert plan.protection_points["slot:dup"] == format_lsn(SEG2 + 1)
+        assert plan.highest_reclaimable_segment_start_lsn == SEG1
+
+
+def test_snapshot_hash_ignores_same_name_record_order():
+    a = _req(standbys=[
+        Standby(name="shared", replayed_lsn=SEG4),
+        Standby(name="shared", replayed_lsn=SEG1),
+    ], slots=[
+        ReplicationSlot(name="dup", active=True, restart_lsn=SEG3),
+        ReplicationSlot(name="dup", active=True, restart_lsn=SEG2),
+    ])
+    b = _req(standbys=[
+        Standby(name="shared", replayed_lsn=SEG1),
+        Standby(name="shared", replayed_lsn=SEG4),
+    ], slots=[
+        ReplicationSlot(name="dup", active=True, restart_lsn=SEG2),
+        ReplicationSlot(name="dup", active=True, restart_lsn=SEG3),
+    ])
+    assert snapshot_hash(a) == snapshot_hash(b)
+    assert compute_plan(a).cutoff_lsn == compute_plan(b).cutoff_lsn
+    assert (compute_plan(a).highest_reclaimable_segment_start_lsn
+            == compute_plan(b).highest_reclaimable_segment_start_lsn)
+
+
+def test_all_orderings_of_mixed_duplicate_records_yield_same_plan():
+    from itertools import permutations
+
+    standbys = [
+        Standby(name="a", replayed_lsn=SEG4),
+        Standby(name="a", replayed_lsn=SEG2 + 1),
+        Standby(name="b", replayed_lsn=SEG3),
+    ]
+    slots = [
+        ReplicationSlot(name="s", active=True, restart_lsn=SEG3 + 7),
+        ReplicationSlot(name="s", active=True, restart_lsn=SEG1 + 2),
+        ReplicationSlot(name="t", active=True, restart_lsn=None),
+    ]
+    expected_hash = snapshot_hash(_req(standbys=standbys, slots=slots))
+    expected_plan = compute_plan(_req(standbys=standbys, slots=slots))
+    for sb_order in permutations(standbys):
+        for slot_order in permutations(slots):
+            req = _req(standbys=list(sb_order), slots=list(slot_order))
+            assert snapshot_hash(req) == expected_hash
+            assert compute_plan(req) == expected_plan
+    # And the merged minimum really is the binding ceiling.
+    assert expected_plan.cutoff_lsn == SEG1 + 2
+    assert expected_plan.highest_reclaimable_segment_start_lsn == SEG0

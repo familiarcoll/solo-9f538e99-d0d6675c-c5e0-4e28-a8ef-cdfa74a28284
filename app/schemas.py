@@ -93,6 +93,8 @@ class PlanResponse(BaseModel):
     protection_points: dict[str, str]
     blockers: list[dict[str, str]]
     segment_size: int
+    rules_version: int = 1
+    requires_recompute: bool = False
     committed_version: int
     committed_boundary_lsn: int
     committed_boundary_lsn_text: str
@@ -124,3 +126,5 @@ class PlanSummary(BaseModel):
     created_at: str
     committed: bool
     commit_version: Optional[int] = None
+    rules_version: int = 1
+    requires_recompute: bool = False

@@ -21,6 +21,19 @@
 `(cutoff // segment_size - 1) * segment_size`（截止点恰好落在段边界时，该段仍被
 占用，需再退一段；没有完整段时返回 `reclaimable=false`）。
 
+### 同名对象与记录顺序（重要）
+
+两份采集结果合并后可能出现**同类同名**的多条记录（如同一备库出现两次、同一复制槽
+既有活跃记录又有失效记录）。规则如下，且与记录顺序无关：
+
+- **每条记录都参与判定**，不是"后者覆盖前者"。
+- 同类同名对象取其中**最小的有效 LSN** 作为保护点：备库取最小 `replayed_lsn`；
+  活跃槽取最小非 NULL `restart_lsn`（NULL 不构成 pin）。
+- **只要同名槽有任意一条记录 `active=false`，该槽即失效并阻塞整份快照回收**，
+  即使另一条同名记录是活跃的。
+- 快照哈希按上述合并后的语义计算（含规则版本号），因此同名记录换序、或重复提交
+  同一快照，都会得到**同一个 plan**，不会放宽回收范围。
+
 ## 并发与持久化语义
 
 - 同一快照（规范化后做 SHA-256，元素顺序无关、整数与 `X/Y` 文本 LSN 等价）重试
@@ -31,12 +44,26 @@
   一律 ROLLBACK，旧边界保留。
 - 计划、当前边界、边界推进日志全部落在 SQLite；进程重启后原样恢复（已自测）。
 
+### 旧 SQLite 卷与待提交计划
+
+- 启动时自动迁移旧卷（`plans` 表补 `rules_version` 列），旧记录标记为
+  `rules_version=1`，其 `plan_id`、截止 LSN、回收上限等**原始数值不变**，仍可按
+  原编号 `GET /plans/{id}` 查到当时算出的结果。
+- 旧计划在提交前会按**其自身快照**以新规则复算：
+  - 复算出的安全上限**低于**旧计划上限 ⇒ 拒绝提交，返回
+    `409 plan_requires_recompute`（附 `stored_` / `safe_` 两个上限和
+    `next_action`），**不改动当前边界、版本和提交历史**；调用方应把同一快照重新
+    `POST /reclaim` 得到修正计划后再提交。
+  - 旧计划仍在新规则安全范围内 ⇒ 走正常的 `expected_version` 与单调边界规则。
+  - 已提交的旧计划属于既有历史，重复提交按普通 no-op 处理。
+- 响应中的 `rules_version` / `requires_recompute` 字段标明计划是否由旧规则生成。
+
 ## API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST | `/reclaim` | 提交保护点快照，返回计划（201；相同快照幂等返回同一计划） |
-| POST | `/plans/{plan_id}/commit` | 带 `expected_version` 提交；409=版本过期 |
+| POST | `/plans/{plan_id}/commit` | 带 `expected_version` 提交；409=`stale_version` 或 `plan_requires_recompute` |
 | GET | `/plans` | 查询历史计划（含是否已提交、提交版本） |
 | GET | `/plans/{plan_id}` | 查询单个计划 |
 | GET | `/boundary` | 当前已提交边界与版本 |
@@ -88,6 +115,8 @@ WAL_REHEARSAL_DB=./data/wal_retention.db uvicorn app.main:app --reload
 python -m pytest tests/ -q
 # 对已运行服务的端到端冒烟（仅用标准库）
 python scripts/smoke_test.py http://127.0.0.1:8000
+# 旧卷（legacy schema）待提交计划的拒绝/重做自测：自动启停服务、临时库
+python scripts/legacy_volume_check.py
 ```
 
 ## Docker Compose
@@ -99,7 +128,8 @@ docker compose logs -f
 ```
 
 SQLite 数据保存在命名卷 `wal_retention_data`（容器内 `/data`），`docker compose
-down` 不会删除卷；如需清空：`docker compose down -v`。
+down` 不会删除卷；如需清空：`docker compose down -v`。沿用旧卷升级镜像时，启动会
+自动迁移 schema，旧计划保留原编号与原始数值（见上文"旧 SQLite 卷与待提交计划"）。
 
 ## 目录结构
 
@@ -110,6 +140,6 @@ app/
   schemas.py     # Pydantic 请求/响应模型
   storage.py     # SQLite：plans 表、边界 meta、boundary_log、原子提交
   main.py        # FastAPI 路由
-tests/           # 29 个 pytest 用例（纯逻辑 + API + 重启/写失败/并发）
+tests/           # pytest 用例（纯逻辑 + API + 换序/同名 + 旧卷迁移/拒绝提交）
 scripts/smoke_test.py  # 对真实 HTTP 服务的标准库冒烟脚本
 ```

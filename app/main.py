@@ -29,6 +29,7 @@ from .storage import (
     PlanNotFoundError,
     StaleVersionError,
     Storage,
+    UnsafePlanError,
 )
 
 DB_PATH = os.environ.get("WAL_REHEARSAL_DB", "/data/wal_retention.db")
@@ -62,7 +63,8 @@ app = FastAPI(
 
 
 def _plan_response(row) -> PlanResponse:
-    boundary = get_storage().get_boundary()
+    storage = get_storage()
+    boundary = storage.get_boundary()
     highest = row["highest_segment_lsn"]
     return PlanResponse(
         plan_id=row["plan_id"],
@@ -75,6 +77,8 @@ def _plan_response(row) -> PlanResponse:
         protection_points=json.loads(row["protection_points"]),
         blockers=json.loads(row["blockers"]),
         segment_size=row["segment_size"],
+        rules_version=row["rules_version"],
+        requires_recompute=storage.plan_requires_recompute(row),
         committed_version=boundary["version"],
         committed_boundary_lsn=boundary["boundary_lsn"],
         committed_boundary_lsn_text=format_lsn(boundary["boundary_lsn"]),
@@ -144,6 +148,24 @@ def commit_plan(plan_id: str, req: CommitRequest) -> CommitResponse:
         ) from exc
     except BoundaryRegressionError as exc:  # pragma: no cover - defensive
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except UnsafePlanError as exc:
+        state = storage.get_boundary()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "plan_requires_recompute",
+                "message": str(exc),
+                "plan_id": exc.plan_id,
+                "stored_highest_reclaimable_segment_start_lsn": exc.stored_lsn,
+                "safe_highest_reclaimable_segment_start_lsn": exc.safe_lsn,
+                "current_version": state["version"],
+                "current_boundary_lsn": state["boundary_lsn"],
+                "next_action": (
+                    "resubmit the snapshot to POST /reclaim and commit the "
+                    "newly computed plan"
+                ),
+            },
+        ) from exc
 
     return CommitResponse(
         plan_id=plan_id,
@@ -158,7 +180,8 @@ def commit_plan(plan_id: str, req: CommitRequest) -> CommitResponse:
 
 @app.get("/plans", response_model=list[PlanSummary])
 def list_plans(limit: int = 100) -> list[PlanSummary]:
-    rows = get_storage().list_plans(limit=min(limit, 500))
+    storage = get_storage()
+    rows = storage.list_plans(limit=min(limit, 500))
     return [
         PlanSummary(
             plan_id=r["plan_id"],
@@ -168,6 +191,8 @@ def list_plans(limit: int = 100) -> list[PlanSummary]:
             created_at=r["created_at"],
             committed=bool(r["committed"]),
             commit_version=r["commit_version"],
+            rules_version=r["rules_version"],
+            requires_recompute=storage.plan_requires_recompute(r),
         )
         for r in rows
     ]

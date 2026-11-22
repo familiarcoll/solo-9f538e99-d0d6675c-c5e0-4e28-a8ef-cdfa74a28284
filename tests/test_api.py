@@ -322,3 +322,69 @@ def test_failed_write_keeps_old_boundary(client, monkeypatch):
     ).json()
     assert ok["committed"] is True
     assert ok["version"] == 2
+
+
+# ------------------------------------------------- duplicate / reorder safety
+
+def _dup_snapshot(order):
+    by_name = {"fast": 4 * SIZE, "slow": SIZE + 5}
+    return _snapshot(
+        current_start=3 * SIZE,
+        backup_lsn=4 * SIZE,
+        standbys=[{"name": n, "replayed_lsn": by_name[n]} for n in order],
+    )
+
+
+def test_same_snapshot_with_reordered_records_returns_identical_plan(client):
+    first = client.post("/reclaim", json=_dup_snapshot(["fast", "slow"])).json()
+    second = client.post("/reclaim", json=_dup_snapshot(["slow", "fast"])).json()
+    assert second["plan_id"] == first["plan_id"]
+    assert second["snapshot_hash"] == first["snapshot_hash"]
+    assert second["cutoff_lsn"] == first["cutoff_lsn"]
+    assert (second["highest_reclaimable_segment_start_lsn"]
+            == first["highest_reclaimable_segment_start_lsn"])
+
+
+def test_same_name_duplicates_take_min_lsn_and_ignore_order(client):
+    snap_a = {
+        "current_segment_start_lsn": 3 * SIZE,
+        "current_segment_end_lsn": 4 * SIZE,
+        "backup_start_lsn": 4 * SIZE,
+        "standbys": [
+            {"name": "shared", "replayed_lsn": 4 * SIZE},
+            {"name": "shared", "replayed_lsn": SIZE + 5},
+        ],
+        "slots": [
+            {"name": "slot_x", "active": True, "restart_lsn": 2 * SIZE + 1},
+            {"name": "slot_x", "active": True, "restart_lsn": SIZE + 3},
+        ],
+    }
+    snap_b = {
+        **snap_a,
+        "standbys": list(reversed(snap_a["standbys"])),
+        "slots": list(reversed(snap_a["slots"])),
+    }
+    a = client.post("/reclaim", json=snap_a).json()
+    b = client.post("/reclaim", json=snap_b).json()
+    assert a["plan_id"] == b["plan_id"]
+    # Smallest valid LSN wins: standby shared at SEG1+5, slot at SEG1+3.
+    assert a["cutoff_lsn"] == SIZE + 3
+    assert a["highest_reclaimable_segment_start_lsn"] == 0
+    assert a["protection_points"]["standby:shared"] == f"0/{SIZE + 5:08X}"
+    assert a["protection_points"]["slot:slot_x"] == f"0/{SIZE + 3:08X}"
+
+
+def test_inactive_duplicate_slot_still_blocks_regardless_of_order(client):
+    for order in ([True, False], [False, True]):
+        snap = _snapshot(
+            current_start=3 * SIZE,
+            backup_lsn=4 * SIZE,
+            slots=[
+                {"name": "dup", "active": active, "restart_lsn": SIZE}
+                for active in order
+            ],
+        )
+        plan = client.post("/reclaim", json=snap).json()
+        assert plan["reclaimable"] is False
+        assert plan["highest_reclaimable_segment_start_lsn"] is None
+        assert [b["name"] for b in plan["blockers"]] == ["dup"]
